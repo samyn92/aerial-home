@@ -1,6 +1,6 @@
 """Package app/ as a webOS IPK.
 
-Usage: python3 tools/build-ipk.py            -> build/io.aerialhome_<version>_all.ipk
+Usage: python3 tools/build-ipk.py            -> build/<app id>_<version>_all.ipk
 
 Writes the same layout ares-package produces: an ar archive holding
 debian-binary, control.tar.gz and data.tar.gz, with tar member names that have

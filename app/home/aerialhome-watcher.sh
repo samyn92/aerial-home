@@ -8,12 +8,16 @@
 #                                    or removed (run by the app through the Homebrew
 #                                    Channel, which it also keeps from hanging), and
 #                                    come back quickly when an app closes
+#   aerialhome-watcher.sh --import   take over from the app's old id, and print its settings
 #
 # Started at boot by /var/lib/webosbrew/init.d/50-aerialhome (with --boot), or by
 # the app when "Replace LG's home screen" is switched on. Runs as its own session
 # (setsid) so it can be stopped as a group. Exits when the app is uninstalled.
-APP=io.aerialhome
-APPDIR=/media/developer/apps/usr/palm/applications/$APP
+APP=io.github.samyn92.aerialhome
+OLD=io.aerialhome # up to 1.6.0
+APPS=/media/developer/apps/usr/palm/applications
+APPDIR=$APPS/$APP
+KEPT=/var/lib/webosbrew/aerialhome/settings.json # the app's copy of its settings
 # State lives in a directory only root can write, never in world-writable /tmp.
 if [ -d /run ]; then STATE=/run/aerialhome; else STATE=/var/run/aerialhome; fi
 PIDFILE=$STATE/watcher.pid
@@ -47,14 +51,15 @@ stop_all() {
 }
 
 launch() {
-  luna-send -n 1 luna://com.webos.applicationManager/launch "{\"id\":\"$APP\"}" </dev/null 2>/dev/null |
+  luna-send -n 1 luna://com.webos.applicationManager/launch "{\"id\":\"${1:-$APP}\"}" </dev/null 2>/dev/null |
     grep -q '"returnValue":true'
 }
 
 # Aerial Home is the home screen: through Home Chooser, or through our own boot script.
 is_home() {
-  [ -f /var/lib/webosbrew/init.d/50-aerialhome ] ||
-    [ "$(cat /var/lib/webosbrew/homechooser/home 2>/dev/null)" = "$APP" ]
+  [ -f /var/lib/webosbrew/init.d/50-aerialhome ] && return 0
+  home=$(cat /var/lib/webosbrew/homechooser/home 2>/dev/null)
+  [ "$home" = "$APP" ] || [ "$home" = "$OLD" ]
 }
 
 # When the app in front closes, webOS shows an empty screen for a second before it opens
@@ -73,6 +78,8 @@ fast_return() {
           [ "$id" = "$APP" ] || [ "$id" = com.webos.app.home ] || [ "$id" = "$front" ] || coming=$id
           ;;
         foreground)
+          # A panel over the app in front, such as Home Chooser, doesn't replace it.
+          case "$line" in *_TYPE_OVERLAY*) continue ;; esac
           front=$id
           coming=
           ;;
@@ -114,7 +121,34 @@ unstick() {
   done
 }
 
+# The old app's page can read its settings and nothing else can, so it's replaced by one
+# that saves them to $KEPT and then opens this app (see moved.js).
+import_old() {
+  [ -f "$APPS/$OLD/index.html" ] || return 0
+  luna-send -n 1 luna://com.webos.applicationManager/closeByAppId "{\"id\":\"$OLD\"}" </dev/null >/dev/null 2>&1
+  stop_all
+  stop_from "$APPS_PIDFILE"
+  cd "$APPS/$OLD" || return 0
+  [ -f index.html.orig ] || cp index.html index.html.orig || return 0
+  cp "$APPDIR/home/moved.js" moved.js && cp "$APPDIR/home/moved.html" index.html || return 0
+  # What the old app downloaded, so it needn't be fetched again.
+  [ -d user-icons ] && [ ! -e "$APPDIR/user-icons" ] && cp -r user-icons "$APPDIR/"
+  [ -d previews ] && [ ! -e "$APPDIR/previews" ] && mv previews "$APPDIR/"
+  sleep 1 # let the old page go, or it would only be brought to the front
+  launch "$OLD" || return 0
+  i=0
+  while [ ! -f "$KEPT" ] && [ $i -lt 9 ]; do
+    i=$((i + 1))
+    sleep 1
+  done
+  cat "$KEPT" 2>/dev/null
+}
+
 case "$1" in
+  --import)
+    import_old
+    exit 0
+    ;;
   --stop)
     stop_all
     exit 0

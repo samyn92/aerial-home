@@ -1,6 +1,6 @@
 {
-  "id": "io.aerialhome",
-  "version": "1.6.0",
+  "id": "io.github.samyn92.aerialhome",
+  "version": "1.7.0",
   "vendor": "Aerial Home",
   "type": "web",
   "appCategory": ["home"],

@@ -12,8 +12,9 @@
 (function () {
   "use strict";
 
-  var APP_ID = "io.aerialhome";
-  var VERSION = "1.6.0";
+  var APP_ID = "io.github.samyn92.aerialhome";
+  var OLD_ID = "io.aerialhome"; // up to 1.6.0
+  var VERSION = "1.7.0";
   var DATA = window.AERIAL_DATA;
   var I18N = window.AERIAL_I18N;
   var SCENE_PATH = "/media/developer/aerial-home/scenes/"; // filled by tools/push-scenes.sh
@@ -30,6 +31,8 @@
   var WATCHER = APP_DIR + "/home/aerialhome-watcher.sh";
   var BOOT_SCRIPT = "/var/lib/webosbrew/init.d/50-aerialhome";
   var KEYBINDS = "/home/root/.config/lginputhook/keybinds.json";
+  var KEPT_DIR = "/var/lib/webosbrew/aerialhome"; // only root can read it
+  var KEPT = KEPT_DIR + "/settings.json";
   var INPUTHOOK_DIR = "/media/developer/apps/usr/palm/services/org.webosbrew.inputhook.service";
   var LG_HOME = "com.webos.app.home";
   var HOME_CHOOSER = "org.webosbrew.homechooser"; // github.com/webosbrew/home-chooser
@@ -47,7 +50,7 @@
     { id: LG_HOME, title: "LG Home", iconPath: "" },
   ];
   // Launchers and stores that make no sense as tiles.
-  var NEVER_LIST = [APP_ID, "tld.my.customhome", "works.partridge.webos-launcher", "com.webos.app.discovery"];
+  var NEVER_LIST = [APP_ID, OLD_ID, "tld.my.customhome", "works.partridge.webos-launcher", "com.webos.app.discovery"];
   // First run: these go into the dock when installed, everything else into "More apps".
   var DEFAULT_DOCK = ["netflix", "youtube.leanback.v4", "amazon", "com.disney.disneyplus-prod", "com.apple.appletv", "spotify-beehive", "org.jellyfin.webos", "cdp-30"];
   // Streamed until the user picks scenes or stores some on the TV.
@@ -86,6 +89,7 @@
     iconStyle: "tv", // tv | appstore | mono
     icons: {}, // per-app choice: { source, url, kind, file, v }
     iconAuto: { appstore: {}, mono: {} }, // what each style resolved to per app (null = no match)
+    homeAsked: false, // asked once to be chosen in Home Chooser, after it took over from our own hooks
     iconAutoRules: 0, // matching rules iconAuto was built with (see ICON_RULES)
   };
 
@@ -101,8 +105,14 @@
   function store(key, value) {
     try { localStorage.setItem(key, JSON.stringify(value)); } catch (e) { /* quota or private mode */ }
   }
-  var settings = Object.assign({}, DEFAULTS, load(STORE_KEY, {}));
-  function saveSettings() { store(STORE_KEY, settings); }
+  var stored = load(STORE_KEY, null);
+  var settings = Object.assign({}, DEFAULTS, stored);
+  var booted = false; // until then the settings may still be the defaults
+  function saveSettings() {
+    if (!booted) return;
+    store(STORE_KEY, settings);
+    keepSettings();
+  }
   var iconCache = load(ICON_KEY, {});
 
   // ------------------------------------------------------------------- i18n
@@ -152,6 +162,47 @@
       return r.stdoutString || "";
     });
   }
+  // ---------------------------------------------------------- kept settings
+  // The page's own storage can be lost: the TV drops it when the app is removed, and may
+  // start it afresh after losing power. A copy of the settings is kept in a file, and a
+  // start without settings takes them from there, or from the app's old id.
+  var kept = { known: false, last: "", timer: 0 };
+  function keepSettings() {
+    clearTimeout(kept.timer);
+    // Not before it's known what the file holds: these could be the defaults.
+    if (kept.known) kept.timer = setTimeout(writeKept, 3000);
+  }
+  function writeKept() {
+    var text = JSON.stringify(settings);
+    if (text === kept.last) return;
+    exec(
+      "umask 077; mkdir -p " + KEPT_DIR + " && echo " + b64(text) + " | base64 -d > " + KEPT + ".tmp && mv " + KEPT + ".tmp " + KEPT + " && echo kept"
+    ).then(function (out) {
+      if (/kept/.test(out)) kept.last = text;
+    }).catch(function () {});
+  }
+  // Resolves to true when settings were found and put back; the page then starts again.
+  function restoreSettings() {
+    return exec("cat " + KEPT + " 2>/dev/null || sh " + WATCHER + " --import; true").then(function (out) {
+      kept.known = true;
+      var s = null;
+      try { s = JSON.parse(out); } catch (e) { /* none, or cut off */ }
+      if (!s || !Array.isArray(s.dockApps)) return false;
+      store(STORE_KEY, s);
+      if (load(STORE_KEY, null) === null) return false;
+      booted = false; // nothing may be saved over them now
+      return true;
+    });
+  }
+  function restoreLater() {
+    setTimeout(function () {
+      restoreSettings().then(function (found) {
+        if (found) location.reload();
+        else keepSettings();
+      }, restoreLater);
+    }, 20000);
+  }
+
   function launch(id, why, params) {
     trace("launch", id + " via " + (why || "?"));
     if (id === HOME_CHOOSER) followChooser();
@@ -452,7 +503,7 @@
   // After an app update the folder may be empty again: fetch every icon still in
   // use and drop the files nothing refers to any more.
   function restoreIconFiles() {
-    return exec("ls " + ICON_DIR + " 2>/dev/null").then(function (out) {
+    return exec("ls " + ICON_DIR + " 2>/dev/null; true").then(function (out) {
       var have = out.split("\n").filter(Boolean);
       var used = {};
       var jobs = [];
@@ -558,12 +609,13 @@
   // ------------------------------------------------- home-screen integration
   // The TV's state is the source of truth; the switches only reflect and change it.
   // chooser: Home Chooser is installed; chosen: it has Aerial Home as the TV's Home app.
-  var system = { homeButton: false, replaceHome: false, inputHook: false, known: false, chooser: false, chosen: false };
+  var system = { homeButton: false, replaceHome: false, inputHook: false, known: false, chooser: false, chosen: false, oldButton: false, oldHome: false };
   var BINDS_MARK = "--keybinds--";
   function readSystem() {
     var cmd =
       "[ -d " + INPUTHOOK_DIR + " ] && echo inputhook; " +
       "[ -f " + BOOT_SCRIPT + " ] && echo replacehome; " +
+      "[ \"$(cat /var/lib/webosbrew/homechooser/home 2>/dev/null)\" = " + OLD_ID + " ] && echo oldhome; " +
       "echo " + BINDS_MARK + "; cat " + KEYBINDS + " 2>/dev/null; true";
     return exec(cmd).then(function (out) {
       var at = out.indexOf(BINDS_MARK);
@@ -571,13 +623,28 @@
       var binds = parseBinds(at === -1 ? "" : out.slice(at + BINDS_MARK.length)) || {};
       system.inputHook = head.indexOf("inputhook") !== -1;
       system.replaceHome = head.indexOf("replacehome") !== -1;
-      system.homeButton = !!(binds[HOME_KEY] && binds[HOME_KEY].id === APP_ID);
+      system.homeButton = isOurs(binds[HOME_KEY]);
+      system.oldButton = system.homeButton && binds[HOME_KEY].id === OLD_ID;
+      system.oldHome = head.indexOf("oldhome") !== -1;
       return readChooser();
     }).then(function () {
       system.known = true;
-      if (system.chosen) return retireHooks();
+      if (system.chooser) {
+        var wasHome = system.oldHome || system.replaceHome || system.homeButton;
+        return retireHooks().then(function () { if (wasHome) askForHome(); });
+      }
       if (system.replaceHome) syncBootScript();
+      if (system.oldButton) return setHomeButton(true);
     });
+  }
+  function isOurs(bind) { return !!bind && (bind.id === APP_ID || bind.id === OLD_ID); }
+  // Aerial Home was the home screen until now, but isn't chosen in Home Chooser (yet).
+  // Home Chooser puts the question to the user; it's asked once.
+  function askForHome() {
+    if (system.chosen || settings.homeAsked || document.hidden) return;
+    settings.homeAsked = true;
+    saveSettings();
+    launch(HOME_CHOOSER, "ask", { request: APP_ID });
   }
   // Home Chooser answers getInfo to any app. Its other calls need a permission that would
   // keep Aerial Home from installing on a TV without Home Chooser, so it isn't requested;
@@ -595,10 +662,10 @@
   // coming back to the front, a Home press and the minutes after we opened it count.
   var chooserCheck = null;
   function checkChooser() {
-    var was = system.chosen;
+    var was = system.chooser;
     if (!chooserCheck) {
       chooserCheck = readChooser().then(function () {
-        if (system.chosen && !was) return readSystem();
+        if (system.chooser && !was) return readSystem();
       }).then(refreshBehaviour).catch(function () {}).then(function () { chooserCheck = null; });
     }
     return chooserCheck;
@@ -613,8 +680,8 @@
       checkChooser().then(function () { if (system.chosen !== was) clearInterval(chooserTimer); });
     }, 2000);
   }
-  // Home Chooser now does what our own hooks did. Left in place they would also bring
-  // Aerial Home back after the user picks another Home app there.
+  // With Home Chooser installed, it decides what the Home button opens. Our own hooks
+  // would bring Aerial Home back whatever the user picks there.
   function retireHooks() {
     var job = Promise.resolve();
     if (system.replaceHome) job = job.then(function () { return setReplaceHome(false); }).then(function () { system.replaceHome = false; });
@@ -631,15 +698,16 @@
       return null;
     }
   }
-  // An update brings a new boot script and watcher: install the script again, and
-  // hand over from a watcher an older version started.
+  // An update can bring a new boot script: install it, and hand over from the watcher an
+  // older version started.
   var bootSynced = false;
   function syncBootScript() {
     if (bootSynced) return;
     bootSynced = true;
     exec(
-      "cp " + APP_DIR + "/home/50-aerialhome " + BOOT_SCRIPT + " && chmod 755 " + BOOT_SCRIPT + "; " +
-      "[ -f /tmp/aerialhome-watcher.pid ] && (setsid sh " + WATCHER + " </dev/null >/dev/null 2>&1 &); true"
+      "[ ! -f /tmp/aerialhome-watcher.pid ] && cmp -s " + APP_DIR + "/home/50-aerialhome " + BOOT_SCRIPT + " || { " +
+      "cp " + APP_DIR + "/home/50-aerialhome " + BOOT_SCRIPT + "; chmod 755 " + BOOT_SCRIPT + "; " +
+      "(setsid sh " + WATCHER + " </dev/null >/dev/null 2>&1 &); }; true"
     ).catch(function () {});
   }
   function b64(s) { return btoa(unescape(encodeURIComponent(s))); }
@@ -650,7 +718,7 @@
       var binds = parseBinds(out);
       if (!binds) throw new Error(t("keybindsBroken"));
       if (on) binds[HOME_KEY] = { action: "launch", id: APP_ID };
-      else if (binds[HOME_KEY] && binds[HOME_KEY].id === APP_ID) delete binds[HOME_KEY];
+      else if (isOurs(binds[HOME_KEY])) delete binds[HOME_KEY];
       // Input Hook reloads the file when it changes; keep a backup and write it atomically.
       return exec(
         "mkdir -p /home/root/.config/lginputhook && { [ ! -f " + KEYBINDS + " ] || [ -f " + KEYBINDS + ".bak ] || cp " + KEYBINDS + " " + KEYBINDS + ".bak; } && " +
@@ -1362,7 +1430,7 @@
       rows: function () {
         var rows = [];
         if (system.chooser) rows.push({ type: "chooser", key: "chooser", label: "Home Chooser", desc: t(system.chosen ? "chooserOn" : "chooserOff") });
-        if (!system.chosen) rows.push(
+        else rows.push(
           { type: "system", key: "replaceHome", label: t("replaceHome"), desc: t("replaceHomeDesc") },
           { type: "system", key: "homeButton", label: t("homeButton"), desc: t("homeButtonDesc") }
         );
@@ -2197,6 +2265,7 @@
   // --------------------------------------------------------------- lifecycle
   document.addEventListener("visibilitychange", function () {
     trace(document.hidden ? "hidden" : "visible");
+    if (!booted) return;
     if (document.hidden) {
       v.pause();
       return;
@@ -2225,87 +2294,108 @@
   });
 
   // ------------------------------------------------------------------- boot
-  buildNav();
-  buildPicker();
-  applyLook();
-  buildDock();
-  buildDrawer();
-  render();
-  watchApps(); // before any other shell command: it keeps the shell answering
-  // Start with the scene list kept from last time. On a first start (or after an
-  // update from a version that bundled its scenes) wait briefly for the TV's list,
-  // so the last scene isn't swapped for a streamed one.
-  var started = false;
-  function startPlayback() {
-    if (started) return;
-    started = true;
-    playScene(ui.scene, true);
-  }
-  if (DATA.scenes.length) startPlayback();
-  setTimeout(startPlayback, 2500);
-  loadLocalScenes().catch(function () { return false; }).then(function (changed) {
-    if (!started) {
-      ui.scene = settings.lastScene || (myScenes()[0] || {}).key;
-      startPlayback();
-    } else if (changed) {
-      var cur = sceneByKey(ui.scene);
-      if (cur && v.getAttribute("src") !== cur.src) playScene(cur.key, true);
-    }
-    // The pictures were just copied in; draw them (and the poster for next time).
-    buildPicker();
-    render();
-  });
-  listPreviews().catch(function () {});
-  refreshWeather();
-  setInterval(tick, 1000);
-  setInterval(checkPlayback, 2000);
-  setInterval(refreshWeather, 15 * 60000);
-
-  loadTvLanguage().then(function () {
-    if (settings.language !== "auto") return;
-    applyLook();
-    renderWeather();
+  function boot() {
+    if (booted) return;
+    booted = true;
     buildNav();
     buildPicker();
+    applyLook();
     buildDock();
     buildDrawer();
     render();
-  }).catch(function () {});
-  Promise.all([loadCatalog().catch(function () {}), loadInputs().catch(function () {})]).then(function () {
-    if (!catalogLoaded) retryApps();
-    seedDrawer();
-    adoptNewApps();
-    buildDock();
-    buildDrawer();
-    render();
-    var ids = dockItems.concat(drawerItems).filter(function (id) { return id.charAt(0) !== "_"; });
-    Promise.all(ids.map(ensureIcon)).then(function () { buildDock(); buildDrawer(); render(); });
-    // Lookups made under older matching rules are dropped and redone.
-    if (settings.iconAutoRules !== ICON_RULES) {
-      settings.iconAuto = { appstore: {}, mono: {} };
-      settings.iconAutoRules = ICON_RULES;
-      saveSettings();
+    watchApps(); // before any other shell command: it keeps the shell answering
+    // Start with the scene list kept from last time. On a first start (or after an
+    // update from a version that bundled its scenes) wait briefly for the TV's list,
+    // so the last scene isn't swapped for a streamed one.
+    var started = false;
+    function startPlayback() {
+      if (started) return;
+      started = true;
+      playScene(ui.scene, true);
     }
-    // Own icons first, then files lost to an app update, then the chosen style's lookups.
-    scanCustomIcons().catch(function () {})
-      .then(function () { return restoreIconFiles().catch(function () {}); })
-      .then(function () {
-        buildDock();
-        buildDrawer();
-        render();
-        startStyleResolution();
-      });
-  });
-  readSystem().catch(function () {});
-  exec("luna-send -n 1 luna://com.webos.service.tv.systemproperty/getSystemInfo '{\"keys\":[\"modelName\",\"firmwareVersion\"]}'; df -h /media/developer | tail -1")
-    .then(function (out) {
-      var m = /"modelName":\s*"([^"]+)"/.exec(out);
-      var f = /"firmwareVersion":\s*"([^"]+)"/.exec(out);
-      var d = out.trim().split("\n").pop().split(/\s+/);
-      about.model = m ? m[1] : "LG webOS TV";
-      about.firmware = f ? t("firmware", { v: f[1] }) : "";
-      about.storage = d.length > 3 ? t("freeOnTv", { v: d[3] }) : "";
-    })
-    .catch(function () {});
-  trace("started", VERSION);
+    if (DATA.scenes.length) startPlayback();
+    setTimeout(startPlayback, 2500);
+    loadLocalScenes().catch(function () { return false; }).then(function (changed) {
+      if (!started) {
+        ui.scene = settings.lastScene || (myScenes()[0] || {}).key;
+        startPlayback();
+      } else if (changed) {
+        var cur = sceneByKey(ui.scene);
+        if (cur && v.getAttribute("src") !== cur.src) playScene(cur.key, true);
+      }
+      // The pictures were just copied in; draw them (and the poster for next time).
+      buildPicker();
+      render();
+    });
+    listPreviews().catch(function () {});
+    refreshWeather();
+    setInterval(tick, 1000);
+    setInterval(checkPlayback, 2000);
+    setInterval(refreshWeather, 15 * 60000);
+
+    loadTvLanguage().then(function () {
+      if (settings.language !== "auto") return;
+      applyLook();
+      renderWeather();
+      buildNav();
+      buildPicker();
+      buildDock();
+      buildDrawer();
+      render();
+    }).catch(function () {});
+    Promise.all([loadCatalog().catch(function () {}), loadInputs().catch(function () {})]).then(function () {
+      if (!catalogLoaded) retryApps();
+      seedDrawer();
+      adoptNewApps();
+      buildDock();
+      buildDrawer();
+      render();
+      var ids = dockItems.concat(drawerItems).filter(function (id) { return id.charAt(0) !== "_"; });
+      Promise.all(ids.map(ensureIcon)).then(function () { buildDock(); buildDrawer(); render(); });
+      // Lookups made under older matching rules are dropped and redone.
+      if (settings.iconAutoRules !== ICON_RULES) {
+        settings.iconAuto = { appstore: {}, mono: {} };
+        settings.iconAutoRules = ICON_RULES;
+        saveSettings();
+      }
+      // Own icons first, then files lost to an app update, then the chosen style's lookups.
+      scanCustomIcons().catch(function () {})
+        .then(function () { return restoreIconFiles().catch(function () {}); })
+        .then(function () {
+          buildDock();
+          buildDrawer();
+          render();
+          startStyleResolution();
+        });
+    });
+    readSystem().catch(function () {});
+    exec("luna-send -n 1 luna://com.webos.service.tv.systemproperty/getSystemInfo '{\"keys\":[\"modelName\",\"firmwareVersion\"]}'; df -h /media/developer | tail -1")
+      .then(function (out) {
+        var m = /"modelName":\s*"([^"]+)"/.exec(out);
+        var f = /"firmwareVersion":\s*"([^"]+)"/.exec(out);
+        var d = out.trim().split("\n").pop().split(/\s+/);
+        about.model = m ? m[1] : "LG webOS TV";
+        about.firmware = f ? t("firmware", { v: f[1] }) : "";
+        about.storage = d.length > 3 ? t("freeOnTv", { v: d[3] }) : "";
+      })
+      .catch(function () {});
+    trace("started", VERSION);
+  }
+  if (stored) {
+    kept.known = true;
+    boot();
+    keepSettings();
+  } else {
+    // Don't keep the user waiting for a service that hangs.
+    var bootTimer = setTimeout(boot, 5000);
+    restoreSettings().then(function (found) {
+      if (found) return location.reload();
+      boot();
+      keepSettings();
+    }, function (e) {
+      trace("no answer about kept settings", e && e.message);
+      boot();
+      restoreLater();
+    }).then(function () { clearTimeout(bootTimer); });
+  }
 })();

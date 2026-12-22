@@ -44,13 +44,13 @@ should work but haven't been tested; reports welcome.
 
 ## Install
 
-Download `io.aerialhome_<version>_all.ipk` from the
+Download `io.github.samyn92.aerialhome_<version>_all.ipk` from the
 [releases](https://github.com/samyn92/aerial-home/releases), then:
 
 ```sh
-scp -O io.aerialhome_*_all.ipk root@<tv>:/media/developer/temp/
+scp -O io.github.samyn92.aerialhome_*_all.ipk root@<tv>:/media/developer/temp/
 ssh root@<tv> 'sleep 120 | timeout -t 110 luna-send -i luna://com.webos.appInstallService/dev/install \
-  "{\"id\":\"io.aerialhome\",\"ipkUrl\":\"/media/developer/temp/$(ls /media/developer/temp | grep aerialhome)\",\"subscribe\":true}"'
+  "{\"id\":\"io.github.samyn92.aerialhome\",\"ipkUrl\":\"/media/developer/temp/$(ls /media/developer/temp | grep aerialhome)\",\"subscribe\":true}"'
 ```
 
 Or from a checkout: `TV=root@<tv> tools/deploy.sh` (builds, installs and launches).
@@ -62,6 +62,14 @@ Then open **Settings → Behaviour** and switch on *Replace LG's home screen* an
 **Turn on Quick Start+** (TV settings → General). Without it every power-on is a full
 boot: webOS only lets homebrew start ~40 s in, so Aerial Home appears late. With it,
 the TV wakes in a few seconds straight back into Aerial Home.
+
+### Updating from 1.6.0 or older
+
+Aerial Home's app id changed in 1.7.0, from `io.aerialhome` to `io.github.samyn92.aerialhome`,
+so the TV sees a new app. Install it next to the old one and open it: it takes over the
+settings and icons, and the Home button and boot script if they were in use. With Home
+Chooser it asks to be chosen again. From then on the old app only opens the new one, and
+you can remove it.
 
 ### Scenes
 
@@ -121,10 +129,10 @@ Aerial Home declares itself a Home app (`"appCategory": ["home"]`), so
 [Home Chooser](https://github.com/webosbrew/home-chooser) offers it as the app the Home
 button opens. Choose it there, or press OK on *Home Chooser* in **Settings → Behaviour**.
 
-Once it's chosen, Home Chooser takes care of the Home button, power-on and app exit, so
-Aerial Home removes its own two hooks from the table above; otherwise they would keep
-overriding whatever is picked in Home Chooser later. “LG Home” in the drawer then opens
-Home Chooser, where LG's home can be chosen again. Aerial Home asks Home Chooser only
+While Home Chooser is installed, it alone decides about the Home button, power-on and app
+exit: Aerial Home removes its own two hooks from the table above and doesn't offer them, and
+asks once to be chosen if it was the home screen until then. Once it's chosen, “LG Home” in
+the drawer opens Home Chooser, where LG's home can be chosen again. Aerial Home asks Home Chooser only
 whether it's the chosen Home app and doesn't request its API permission, which would keep
 it from installing on TVs without Home Chooser.
 
@@ -157,6 +165,11 @@ What leaves the TV:
 - **Icons**: with the *App Store* style, the names of your third-party apps go to
   Apple's iTunes Search API; picker searches send what you type. Dashboard Icons and
   Simple Icons indexes are downloaded from jsDelivr and searched on the TV.
+
+A copy of the settings, including the weather place, stays on the TV in
+`/var/lib/webosbrew/aerialhome/settings.json`, readable only by root. It brings the settings
+back if the TV loses the app's own storage, and it's still there after an uninstall: delete
+it to start from scratch.
 
 No analytics, no accounts. If your TV exposes the web inspector (port 9998, used for
 development below), anyone on your network can run code in the app, and so as root:

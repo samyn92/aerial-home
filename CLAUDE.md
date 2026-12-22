@@ -28,6 +28,13 @@ and releases. Examples use `<tv>`.
 - Home Chooser opens as an overlay, so the page gets no `visibilitychange` when it closes.
 - Don't add `requiredPermissions` for Home Chooser to `appinfo.json`: the app would then fail
   to install on TVs that don't have it.
+- The TV stores `localStorage` per app id and can lose it. Settings are also kept in
+  `/var/lib/webosbrew/aerialhome/settings.json`; nothing may save settings before `boot()`,
+  or defaults could replace the real ones.
+- The Homebrew Channel's `exec` fails when the command exits non-zero, so end a command that
+  may find nothing (`ls`, `cat`) with `; true`.
+- The app id was `io.aerialhome` up to 1.6.0, and `io.aerialhome.tube` is a different app:
+  match ids whole.
 - `luna-send` output varies in spacing (`"state": "Active"`), so allow for spaces when matching.
 
 ## Checking a change
@@ -43,5 +50,5 @@ before and after on the TV: a desktop browser hides the stutter.
 2. Run `tools/deploy.sh`, test on the TV, and release that same package from `build/`. Each
    build has new timestamps, so building again gives a file nobody tested.
 3. Create the GitHub release `v<version>` with three files: the `.ipk`,
-   `io.aerialhome.manifest.json` and `SHA256SUMS` covering both. The Homebrew store
+   `io.github.samyn92.aerialhome.manifest.json` and `SHA256SUMS` covering both. The Homebrew store
    submission reads the manifest from the latest release, so keep these names.

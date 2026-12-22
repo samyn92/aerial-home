@@ -10,6 +10,7 @@ SSH="ssh -o BatchMode=yes -o ConnectTimeout=8 $TV"
 python3 -I "$ROOT/tools/build-data.py"
 IPK=$(python3 -I "$ROOT/tools/build-ipk.py" | awk '{print $1}')
 NAME=$(basename "$IPK")
+ID=${NAME%%_*}
 
 echo "== copying $NAME"
 $SSH "mkdir -p /media/developer/temp && cat > /media/developer/temp/$NAME" <"$IPK"
@@ -22,7 +23,7 @@ echo "== installing"
 # shell's own command line and would kill the shell.
 $SSH "LOG=/tmp/aerialhome-install.log
 (sleep 120 | timeout -t 110 luna-send -i luna://com.webos.appInstallService/dev/install \
-  '{\"id\":\"io.aerialhome\",\"ipkUrl\":\"/media/developer/temp/$NAME\",\"subscribe\":true}' >\$LOG 2>&1 &)
+  '{\"id\":\"$ID\",\"ipkUrl\":\"/media/developer/temp/$NAME\",\"subscribe\":true}' >\$LOG 2>&1 &)
 i=0
 while [ \$i -lt 110 ] && ! grep -q -E '\"statusValue\":30|errorCode|\"failed\"' \$LOG 2>/dev/null; do i=\$((i + 1)); sleep 1; done
 rm -f /media/developer/temp/$NAME
@@ -30,5 +31,5 @@ if grep -q '\"statusValue\":30' \$LOG; then echo \"installed in \${i}s\"; else e
   grep -v -i -E "post-quantum|store now|upgraded|pq.html" | cut -c1-200
 
 echo "== launching"
-$SSH 'luna-send -n 1 luna://com.webos.applicationManager/launch "{\"id\":\"io.aerialhome\"}" </dev/null'
+$SSH "luna-send -n 1 luna://com.webos.applicationManager/launch '{\"id\":\"$ID\"}' </dev/null"
 echo
