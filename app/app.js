@@ -13,7 +13,7 @@
   "use strict";
 
   var APP_ID = "io.aerialhome";
-  var VERSION = "1.5.0";
+  var VERSION = "1.5.2";
   var DATA = window.AERIAL_DATA;
   var I18N = window.AERIAL_I18N;
   var SCENE_PATH = "/media/developer/aerial-home/scenes/"; // filled by tools/push-scenes.sh
@@ -21,6 +21,7 @@
   var APP_DIR = "/media/developer/apps/usr/palm/applications/" + APP_ID;
   var STORE_KEY = "aerialHome.settings.v1";
   var ICON_KEY = "aerialHome.icons.v1";
+  var CATALOG_KEY = "aerialHome.catalog.v1"; // last installed-apps list read
   var LOCAL_KEY = "aerialHome.localScenes.v1"; // last scene list read from SCENE_PATH
   var SAFE_PATH = /^\/[A-Za-z0-9._\/+@-]+$/;
   function safePath(p) { return SAFE_PATH.test(p) && p.indexOf("..") === -1; }
@@ -165,21 +166,31 @@
   var catalog = {};
   var catalogLoaded = false; // the installed apps have been read at least once
   EXTRA_APPS.forEach(function (a) { catalog[a.id] = Object.assign({ system: true }, a); });
+  // The installed apps can only be read through the Homebrew Channel's root shell,
+  // and that service sometimes stops answering after the TV wakes from standby.
+  // The last list read is kept, so the dock and drawer stay as they were until it
+  // answers again (launching apps doesn't need it).
+  load(CATALOG_KEY, []).forEach(function (a) { if (a && a.id && !catalog[a.id]) catalog[a.id] = a; });
 
   function loadCatalog() {
     return exec("luna-send -n 1 luna://com.webos.applicationManager/listApps '{}'").then(function (out) {
-      var apps = (JSON.parse(out || "{}").apps) || [];
+      var r = JSON.parse(out || "{}");
+      // An error or an empty answer is not "everything was uninstalled".
+      if (r.returnValue === false || !r.apps || !r.apps.length) throw new Error("listApps: " + (r.errorText || "no apps"));
       // A reload replaces the installed apps, so uninstalled ones drop out; the
       // extra system apps and the inputs stay.
       Object.keys(catalog).forEach(function (id) {
         if (!catalog[id].input && !EXTRA_APPS.some(function (a) { return a.id === id; })) delete catalog[id];
       });
-      apps.forEach(function (a) {
+      var seen = [];
+      r.apps.forEach(function (a) {
         if (a.visible === false || a.noWindow || NEVER_LIST.indexOf(a.id) !== -1) return;
         var p = a.largeIcon || a.icon || "";
         if (p && p.charAt(0) !== "/") p = (a.folderPath || "") + "/" + p;
         catalog[a.id] = { id: a.id, title: a.title, iconPath: p, system: !!a.systemApp };
+        seen.push(catalog[a.id]);
       });
+      store(CATALOG_KEY, seen);
       catalogLoaded = true;
     });
   }
@@ -203,7 +214,7 @@
   function isInput(id) { return !!(catalog[id] && catalog[id].input); }
   // First run: everything installed that isn't in the dock goes into "More apps".
   function seedDrawer() {
-    if (settings.drawerApps) return;
+    if (settings.drawerApps || !catalogLoaded) return;
     settings.dockApps = DEFAULT_DOCK.filter(function (id) { return catalog[id] && !catalog[id].input; });
     var system = ["com.webos.app.livetv", "com.palm.app.settings", "com.webos.app.browser", "com.webos.app.mediadiscovery", LG_HOME];
     var user = Object.keys(catalog).filter(function (id) {
@@ -231,10 +242,21 @@
   }
   // Aerial Home rarely restarts (Quick Start+ keeps it running), so it reloads the
   // installed apps whenever it comes back to the front.
+  // When the list can't be read, it's tried again (less often each time) until it can.
   var appsReload = null;
+  var appsRetry = { timer: 0, delay: 0 };
+  function retryApps() {
+    clearTimeout(appsRetry.timer);
+    appsRetry.delay = Math.min(120000, (appsRetry.delay || 5000) * 2);
+    trace("apps retry", appsRetry.delay / 1000 + "s");
+    appsRetry.timer = setTimeout(function () { if (!document.hidden) reloadApps(); }, appsRetry.delay);
+  }
   function reloadApps() {
     if (appsReload) return appsReload;
+    clearTimeout(appsRetry.timer);
     appsReload = loadCatalog().then(function () {
+      appsRetry.delay = 0;
+      seedDrawer();
       adoptNewApps();
       buildDock();
       buildDrawer();
@@ -242,6 +264,9 @@
       render();
       var ids = dockItems.concat(drawerItems).filter(function (id) { return id.charAt(0) !== "_"; });
       return Promise.all(ids.map(ensureIcon)).then(function () { buildDock(); buildDrawer(); render(); });
+    }, function (e) {
+      trace("apps unavailable", e && e.message);
+      retryApps();
     }).catch(function () {}).then(function () { appsReload = null; });
     return appsReload;
   }
@@ -255,11 +280,14 @@
     iconQueue = iconQueue.then(function () {
       if (Object.prototype.hasOwnProperty.call(iconCache, id)) return;
       return luna("luna://org.webosbrew.hbchannel.service/exec", { command: "cat '" + c.iconPath + "'" }, 15000)
-        .then(function (r) { iconCache[id] = r.stdoutBytes && r.stdoutBytes.length > 200 ? "data:image/png;base64," + r.stdoutBytes : null; })
-        .catch(function () { iconCache[id] = null; })
-        .then(function () { store(ICON_KEY, iconCache); });
+        .then(function (r) {
+          iconCache[id] = r.stdoutBytes && r.stdoutBytes.length > 200 ? "data:image/png;base64," + r.stdoutBytes : null;
+          store(ICON_KEY, iconCache);
+        })
+        // The root shell didn't answer: not "this app has no icon", so try again next time.
+        .catch(function () {});
     });
-    return iconQueue.then(function () { return iconCache[id]; });
+    return iconQueue.then(function () { return iconCache[id] || null; });
   }
 
   // ------------------------------------------------------------ icon sources
@@ -1986,6 +2014,7 @@
     render();
   }).catch(function () {});
   Promise.all([loadCatalog().catch(function () {}), loadInputs().catch(function () {})]).then(function () {
+    if (!catalogLoaded) retryApps();
     seedDrawer();
     adoptNewApps();
     buildDock();
