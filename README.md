@@ -110,7 +110,8 @@ missing ones again, and files no longer in use are removed.
 | Power-on and app exit | `/var/lib/webosbrew/init.d/50-aerialhome` starts `app/home/aerialhome-watcher.sh`, which relaunches Aerial Home when `com.webos.app.home` comes to the front (at most 3× per 30 s) | Switch off in Behaviour |
 
 While Aerial Home runs, the same script (`--apps`) also tells it when apps are installed or
-removed. It keeps the Homebrew Channel's service answering too: that service can hang on a
+removed, and opens Aerial Home as soon as the app in front closes: webOS itself shows an
+empty screen for a second first. It keeps the Homebrew Channel's service answering too: that service can hang on a
 process it started that never became the command it was meant to be, and the script ends
 only such a process.
 

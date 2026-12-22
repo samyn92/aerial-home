@@ -6,7 +6,8 @@
 #   aerialhome-watcher.sh --allow    leave LG's home alone until Aerial Home is back
 #   aerialhome-watcher.sh --apps     print a line whenever an app is installed, updated
 #                                    or removed (run by the app through the Homebrew
-#                                    Channel, which it also keeps from hanging)
+#                                    Channel, which it also keeps from hanging), and
+#                                    come back quickly when an app closes
 #
 # Started at boot by /var/lib/webosbrew/init.d/50-aerialhome (with --boot), or by
 # the app when "Replace LG's home screen" is switched on. Runs as its own session
@@ -43,6 +44,49 @@ stop_all() {
     stop_from "$LEGACY_PIDFILE"
   fi
   rm -f "$LEGACY_PIDFILE"
+}
+
+launch() {
+  luna-send -n 1 luna://com.webos.applicationManager/launch "{\"id\":\"$APP\"}" </dev/null 2>/dev/null |
+    grep -q '"returnValue":true'
+}
+
+# Aerial Home is the home screen: through Home Chooser, or through our own boot script.
+is_home() {
+  [ -f /var/lib/webosbrew/init.d/50-aerialhome ] ||
+    [ "$(cat /var/lib/webosbrew/homechooser/home 2>/dev/null)" = "$APP" ]
+}
+
+# When the app in front closes, webOS shows an empty screen for a second before it opens
+# the home screen. Open Aerial Home at once instead, unless another app is on its way.
+fast_return() {
+  front=
+  coming=
+  luna-send -n 1000000 luna://com.webos.applicationManager/getAppLifeEvents '{"subscribe":true}' </dev/null 2>/dev/null |
+    while read -r line; do
+      event=${line#*\"event\":\"}
+      event=${event%%\"*}
+      id=${line#*\"appId\":\"}
+      id=${id%%\"*}
+      case "$event" in
+        splash | launch | relaunch)
+          [ "$id" = "$APP" ] || [ "$id" = com.webos.app.home ] || [ "$id" = "$front" ] || coming=$id
+          ;;
+        foreground)
+          front=$id
+          coming=
+          ;;
+        close | stop)
+          [ "$id" = "$coming" ] && coming=
+          [ "$event" = close ] && [ "$id" = "$front" ] || continue
+          front=
+          if [ -z "$coming" ] && [ "$id" != "$APP" ] && [ "$id" != com.webos.app.home ] && [ ! -f "$ALLOW" ] && is_home; then
+            luna-send -n 1 luna://com.webos.service.tvpower/power/getPowerState '{}' </dev/null 2>/dev/null |
+              grep -q '"state": *"Active"' && launch
+          fi
+          ;;
+      esac
+    done
 }
 
 # The Homebrew Channel's service sometimes hangs for good: a process it forks to run a
@@ -89,6 +133,7 @@ case "$1" in
     echo $$ >"$APPS_PIDFILE"
     trap '' PIPE
     unstick &
+    fast_return &
     luna-send -n 1000000 luna://com.webos.applicationManager/listApps '{"subscribe":true}' </dev/null 2>/dev/null |
       {
         read -r line && echo ready # the first answer is the whole list as it is now
@@ -107,11 +152,6 @@ state_dir
 stop_all
 echo $$ >"$PIDFILE"
 exec >>"$STATE/watcher.log" 2>&1
-
-launch() {
-  luna-send -n 1 luna://com.webos.applicationManager/launch "{\"id\":\"$APP\"}" </dev/null 2>/dev/null |
-    grep -q '"returnValue":true'
-}
 
 if [ "$1" = "--boot" ]; then
   # The app manager accepts launches a little while after boot.
