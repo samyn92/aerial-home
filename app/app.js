@@ -154,6 +154,7 @@
   }
   function launch(id, why, params) {
     trace("launch", id + " via " + (why || "?"));
+    if (id === HOME_CHOOSER) followChooser();
     // While Home Chooser has us as the Home app, webOS opens us in place of LG's home
     // (webOS 6 to 9), so the way back to it is Home Chooser's own list.
     if (id === LG_HOME && system.chosen) {
@@ -589,6 +590,28 @@
       // A slow answer changes nothing; anything else means it isn't there.
       if (!/^timeout/.test(e.message)) system.chooser = system.chosen = false;
     });
+  }
+  // Home Chooser may have been used. It opens over us without hiding us, so besides
+  // coming back to the front, a Home press and the minutes after we opened it count.
+  var chooserCheck = null;
+  function checkChooser() {
+    var was = system.chosen;
+    if (!chooserCheck) {
+      chooserCheck = readChooser().then(function () {
+        if (system.chosen && !was) return readSystem();
+      }).then(refreshBehaviour).catch(function () {}).then(function () { chooserCheck = null; });
+    }
+    return chooserCheck;
+  }
+  var chooserTimer = 0;
+  function followChooser() {
+    var left = 60;
+    clearInterval(chooserTimer);
+    chooserTimer = setInterval(function () {
+      if (--left <= 0 || document.hidden) return clearInterval(chooserTimer);
+      var was = system.chosen;
+      checkChooser().then(function () { if (system.chosen !== was) clearInterval(chooserTimer); });
+    }, 2000);
   }
   // Home Chooser now does what our own hooks did. Left in place they would also bring
   // Aerial Home back after the user picks another Home app there.
@@ -1559,6 +1582,27 @@
       (desc ? '<div class="desc">' + esc(desc) + "</div>" : "") + "</div>" + right + "</div>";
   }
   function focusable(r) { return r.type !== "head"; }
+  // The rows on screen are drawn at once and the rest a few per frame: the library's
+  // 200 rows would hold up the first picture for half a second.
+  var rowsFill = 0;
+  function fillRows() {
+    cancelAnimationFrame(rowsFill);
+    el.rows.innerHTML = rowsCache.slice(0, 12).map(rowHtml).join("");
+    rowsFill = requestAnimationFrame(function more() {
+      if (addRows(16)) rowsFill = requestAnimationFrame(more);
+    });
+  }
+  function addRows(n) {
+    var from = el.rows.children.length;
+    if (from >= rowsCache.length) return false;
+    el.rows.insertAdjacentHTML("beforeend", rowsCache.slice(from, from + n).map(rowHtml).join(""));
+    return true;
+  }
+  // The node of a row, drawing up to it (and a screenful more) if it isn't there yet.
+  function rowNode(i) {
+    if (i >= el.rows.children.length) addRows(i - el.rows.children.length + 12);
+    return el.rows.children[i];
+  }
   function buildSection() {
     var s = SECTIONS[ui.section];
     if (s.name !== "icons") picker = null;
@@ -1567,7 +1611,7 @@
     el.title.textContent = picker ? t("iconFor", { name: appTitle(picker.id) }) : t(s.name);
     el.sub.textContent = picker ? t("iconPickerSub") : s.sub ? t(s.sub, { n: DATA.library.length }) : "Aerial Home";
     el.hint.textContent = t(picker ? "iconPickerHint" : s.hint);
-    el.rows.innerHTML = rowsCache.map(rowHtml).join("");
+    fillRows();
     el.rows.style.transform = "translateY(0px)";
     if (s.name === "apps") loadMissingIcons();
     if (s.name === "behaviour") readSystem().then(refreshBehaviour).catch(function () {});
@@ -1577,7 +1621,7 @@
     var was = rowsCache[ui.row];
     var id = function (r) { return r.id || r.key || r.label; };
     rowsCache = SECTIONS[ui.section].rows();
-    el.rows.innerHTML = rowsCache.map(rowHtml).join("");
+    fillRows();
     if (SECTIONS[ui.section].name === "apps") loadMissingIcons();
     ui.row = Math.min(ui.row, rowsCache.length - 1);
     var found = false;
@@ -1590,7 +1634,7 @@
     if (ui.zone === "settings" && SECTIONS[ui.section].name === "behaviour") redrawSection();
   }
   function scrollRowIntoView() {
-    var node = el.rows.children[ui.row];
+    var node = rowNode(ui.row);
     if (!node) return;
     var wrapH = el.rowsWrap.clientHeight;
     var top = node.offsetTop;
@@ -1654,7 +1698,7 @@
       focusedNav.classList.toggle("on", ui.settingsZone === "side");
       focusedNav.classList.toggle("sel", ui.settingsZone !== "side");
     }
-    var nextRow = ui.settingsZone === "rows" ? el.rows.children[ui.row] : null;
+    var nextRow = ui.settingsZone === "rows" ? rowNode(ui.row) : null;
     if (focusedRow && focusedRow !== nextRow) focusedRow.classList.remove("on", "moving");
     focusedRow = nextRow;
     if (focusedRow) {
@@ -1841,8 +1885,8 @@
     saveSettings();
     appOrderDirty = true;
     var next = ui.row + dir;
-    var currentNode = el.rows.children[ui.row];
-    var nextNode = el.rows.children[next];
+    var currentNode = rowNode(ui.row);
+    var nextNode = rowNode(next);
     if (dir < 0) el.rows.insertBefore(currentNode, nextNode);
     else el.rows.insertBefore(nextNode, currentNode);
     rowsCache[ui.row] = rowsCache[next];
@@ -2164,14 +2208,13 @@
     play();
     // Something may have been installed or removed meanwhile.
     reloadApps();
-    // Home Chooser may have been used meanwhile.
-    var was = system.chosen;
-    readChooser().then(function () { if (system.chosen && !was) return readSystem(); }).then(refreshBehaviour).catch(function () {});
+    checkChooser();
   });
   // Launched again while running (Home button, watcher): come to the front and start
   // fresh on the dock. With handlesRelaunch the system leaves bringing us forward to us.
   document.addEventListener("webOSRelaunch", function () {
     trace("relaunch");
+    checkChooser();
     var sys = window.webOSSystem || window.PalmSystem;
     if (sys && sys.activate) sys.activate();
     ui.zone = "dock";
