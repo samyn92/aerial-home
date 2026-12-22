@@ -39,7 +39,8 @@ should work but haven't been tested; reports welcome.
 - A rooted TV with the [Homebrew Channel](https://github.com/webosbrew/webos-homebrew-channel)
   and root SSH enabled.
 - [LG Input Hook](https://repo.webosbrew.org/apps/org.webosbrew.inputhook/) for the
-  Home button (optional; everything else works without it).
+  Home button (optional; everything else works without it), or
+  [Home Chooser](https://github.com/webosbrew/home-chooser), which sets the TV's Home app.
 
 ## Install
 
@@ -55,7 +56,8 @@ ssh root@<tv> 'sleep 120 | timeout -t 110 luna-send -i luna://com.webos.appInsta
 Or from a checkout: `TV=root@<tv> tools/deploy.sh` (builds, installs and launches).
 
 Then open **Settings → Behaviour** and switch on *Replace LG's home screen* and
-*Home button opens Aerial Home*.
+*Home button opens Aerial Home*. With [Home Chooser](#home-chooser) installed, pick
+*Home Chooser* there instead.
 
 **Turn on Quick Start+** (TV settings → General). Without it every power-on is a full
 boot: webOS only lets homebrew start ~40 s in, so Aerial Home appears late. With it,
@@ -107,6 +109,26 @@ missing ones again, and files no longer in use are removed.
 | Home button | `"773"` mapping in `/home/root/.config/lginputhook/keybinds.json` (LG Input Hook) | Switch off in Behaviour |
 | Power-on and app exit | `/var/lib/webosbrew/init.d/50-aerialhome` starts `app/home/aerialhome-watcher.sh`, which relaunches Aerial Home when `com.webos.app.home` comes to the front (at most 3× per 30 s) | Switch off in Behaviour |
 
+While Aerial Home runs, the same script (`--apps`) also tells it when apps are installed or
+removed. It keeps the Homebrew Channel's service answering too: that service can hang on a
+process it started that never became the command it was meant to be, and the script ends
+only such a process.
+
+### Home Chooser
+
+Aerial Home declares itself a Home app (`"appCategory": ["home"]`), so
+[Home Chooser](https://github.com/webosbrew/home-chooser) offers it as the app the Home
+button opens. Choose it there, or press OK on *Home Chooser* in **Settings → Behaviour**.
+
+Once it's chosen, Home Chooser takes care of the Home button, power-on and app exit, so
+Aerial Home removes its own two hooks from the table above; otherwise they would keep
+overriding whatever is picked in Home Chooser later. “LG Home” in the drawer then opens
+Home Chooser, where LG's home can be chosen again. Aerial Home asks Home Chooser only
+whether it's the chosen Home app and doesn't request its API permission, which would keep
+it from installing on TVs without Home Chooser.
+
+### Without Home Chooser
+
 Opening “LG Home” from the drawer tells the watcher (`--allow`) to leave it alone until
 Aerial Home is back in front. The watcher keeps its state in the root-only
 `/run/aerialhome/`. Switching the Home button changes only its own `"773"` entry in
@@ -117,7 +139,7 @@ removes itself and the Home button mapping at the next power-on.
 ## Privacy and security
 
 Aerial Home runs shell commands as root through the Homebrew Channel: to read other
-apps' icons, install the boot script and the Home button mapping, and download
+apps' icons, list the installed apps and hear when that list changes, install the boot script and the Home button mapping, and download
 icons. Only fixed commands and validated paths go in; text from apps, inputs and the
 network is escaped before it is shown, and a Content-Security-Policy allows only the
 app's own scripts.

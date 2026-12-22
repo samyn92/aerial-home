@@ -13,7 +13,7 @@
   "use strict";
 
   var APP_ID = "io.aerialhome";
-  var VERSION = "1.5.2";
+  var VERSION = "1.6.0";
   var DATA = window.AERIAL_DATA;
   var I18N = window.AERIAL_I18N;
   var SCENE_PATH = "/media/developer/aerial-home/scenes/"; // filled by tools/push-scenes.sh
@@ -32,6 +32,7 @@
   var KEYBINDS = "/home/root/.config/lginputhook/keybinds.json";
   var INPUTHOOK_DIR = "/media/developer/apps/usr/palm/services/org.webosbrew.inputhook.service";
   var LG_HOME = "com.webos.app.home";
+  var HOME_CHOOSER = "org.webosbrew.homechooser"; // github.com/webosbrew/home-chooser
 
   // Apps whose packages are missing on this TV or have no usable icon.
   var BRAND = {
@@ -151,12 +152,18 @@
       return r.stdoutString || "";
     });
   }
-  function launch(id, why) {
+  function launch(id, why, params) {
     trace("launch", id + " via " + (why || "?"));
+    // While Home Chooser has us as the Home app, webOS opens us in place of LG's home
+    // (webOS 6 to 9), so the way back to it is Home Chooser's own list.
+    if (id === LG_HOME && system.chosen) {
+      toast(t("lgHomeInChooser"));
+      return launch(HOME_CHOOSER, "lghome");
+    }
     // Opening LG's home on purpose: tell the watcher to leave it alone until we're back.
     var ready = id === LG_HOME ? exec("sh " + WATCHER + " --allow").catch(function () {}) : Promise.resolve();
     return ready.then(function () {
-      return luna("luna://com.webos.applicationManager/launch", { id: id });
+      return luna("luna://com.webos.applicationManager/launch", params ? { id: id, params: params } : { id: id });
     }).catch(function () {
       toast(t("couldNotOpen", { name: appTitle(id) }));
     });
@@ -167,7 +174,7 @@
   var catalogLoaded = false; // the installed apps have been read at least once
   EXTRA_APPS.forEach(function (a) { catalog[a.id] = Object.assign({ system: true }, a); });
   // The installed apps can only be read through the Homebrew Channel's root shell,
-  // and that service sometimes stops answering after the TV wakes from standby.
+  // and that service sometimes hangs (see unstick in aerialhome-watcher.sh).
   // The last list read is kept, so the dock and drawer stay as they were until it
   // answers again (launching apps doesn't need it).
   load(CATALOG_KEY, []).forEach(function (a) { if (a && a.id && !catalog[a.id]) catalog[a.id] = a; });
@@ -258,17 +265,69 @@
       appsRetry.delay = 0;
       seedDrawer();
       adoptNewApps();
-      buildDock();
-      buildDrawer();
-      if (ui.zone === "settings") buildSection();
+      rebuildApps();
+      if (ui.zone === "settings" && !picker && ["apps", "icons", "about"].indexOf(SECTIONS[ui.section].name) !== -1) redrawSection();
       render();
       var ids = dockItems.concat(drawerItems).filter(function (id) { return id.charAt(0) !== "_"; });
-      return Promise.all(ids.map(ensureIcon)).then(function () { buildDock(); buildDrawer(); render(); });
+      return Promise.all(ids.map(ensureIcon)).then(function () { rebuildApps(); render(); });
     }, function (e) {
       trace("apps unavailable", e && e.message);
       retryApps();
     }).catch(function () {}).then(function () { appsReload = null; });
     return appsReload;
+  }
+  // The dock and drawer again, with the focus on the same app: apps can come and go
+  // while the user is moving through them.
+  function rebuildApps() {
+    var inDock = dockItems[ui.dockFocus];
+    var inDrawer = drawerItems[ui.drawerFocus];
+    buildDock();
+    buildDrawer();
+    if (dockItems.indexOf(inDock) !== -1) ui.dockFocus = dockItems.indexOf(inDock);
+    if (drawerItems.indexOf(inDrawer) !== -1) ui.drawerFocus = drawerItems.indexOf(inDrawer);
+  }
+  // Apps installed or removed while Aerial Home is in front (from a phone or a
+  // computer, or a store download finishing after the user left the store). Only root
+  // may subscribe to the app list, so the watcher script does, through the Homebrew
+  // Channel, and prints a line for each change. It also frees the Homebrew Channel's
+  // service when that hangs.
+  // Two starts in quick succession (after an update, say) can end each other's script,
+  // so a watch that ends is soon started again, less often if it keeps ending.
+  var appsWatch = { bridge: null, timer: 0, delay: 0, changed: 0 };
+  function watchApps() {
+    var b = (appsWatch.bridge = new PalmServiceBridge());
+    var since = Date.now();
+    var restarted = appsWatch.delay > 0;
+    function ended(why) {
+      if (appsWatch.bridge !== b) return;
+      clearTimeout(appsWatch.timer);
+      appsWatch.bridge = null;
+      if (b.cancel) b.cancel();
+      if (Date.now() - since > 60000) appsWatch.delay = 0;
+      appsWatch.delay = Math.min(600000, appsWatch.delay * 2 || 3000);
+      trace("apps watch ended", why + ", again in " + appsWatch.delay / 1000 + "s");
+      appsWatch.timer = setTimeout(watchApps, appsWatch.delay);
+    }
+    appsWatch.timer = setTimeout(function () { ended("no answer"); }, 30000);
+    b.onservicecallback = function (msg) {
+      if (appsWatch.bridge !== b) return;
+      var r;
+      try { r = JSON.parse(msg); } catch (e) { r = {}; }
+      if (r.returnValue === false || r.event === "exit" || r.event === "close") return ended(r.errorText || r.event || "error");
+      if (r.event !== "stdoutData") return;
+      clearTimeout(appsWatch.timer);
+      // After a gap, read the list once: something may have changed in it.
+      if (!restarted && !/changed|unstuck/.test(r.stdoutString)) return;
+      restarted = false;
+      trace("apps changed", r.stdoutString.trim());
+      // Coming back to the front reloads the apps anyway.
+      clearTimeout(appsWatch.changed);
+      appsWatch.changed = setTimeout(function () {
+        if (!document.hidden) Promise.resolve(appsReload).then(reloadApps);
+      }, 1000);
+    };
+    // Without "subscribe" the bridge passes on the first answer only.
+    b.call("luna://org.webosbrew.hbchannel.service/spawn", JSON.stringify({ subscribe: true, command: "exec setsid sh " + WATCHER + " --apps" }));
   }
 
   // Other apps' icons are outside our sandbox; read them as root and cache them.
@@ -496,7 +555,8 @@
 
   // ------------------------------------------------- home-screen integration
   // The TV's state is the source of truth; the switches only reflect and change it.
-  var system = { homeButton: false, replaceHome: false, inputHook: false, known: false };
+  // chooser: Home Chooser is installed; chosen: it has Aerial Home as the TV's Home app.
+  var system = { homeButton: false, replaceHome: false, inputHook: false, known: false, chooser: false, chosen: false };
   var BINDS_MARK = "--keybinds--";
   function readSystem() {
     var cmd =
@@ -510,9 +570,32 @@
       system.inputHook = head.indexOf("inputhook") !== -1;
       system.replaceHome = head.indexOf("replacehome") !== -1;
       system.homeButton = !!(binds[HOME_KEY] && binds[HOME_KEY].id === APP_ID);
+      return readChooser();
+    }).then(function () {
       system.known = true;
+      if (system.chosen) return retireHooks();
       if (system.replaceHome) syncBootScript();
     });
+  }
+  // Home Chooser answers getInfo to any app. Its other calls need a permission that would
+  // keep Aerial Home from installing on a TV without Home Chooser, so it isn't requested;
+  // "appCategory": ["home"] in appinfo.json is all it takes to be offered as Home app.
+  function readChooser() {
+    return luna("luna://" + HOME_CHOOSER + ".service/getInfo", {}).then(function (r) {
+      system.chooser = true;
+      system.chosen = r.isSelectedHome === true;
+    }, function (e) {
+      // A slow answer changes nothing; anything else means it isn't there.
+      if (!/^timeout/.test(e.message)) system.chooser = system.chosen = false;
+    });
+  }
+  // Home Chooser now does what our own hooks did. Left in place they would also bring
+  // Aerial Home back after the user picks another Home app there.
+  function retireHooks() {
+    var job = Promise.resolve();
+    if (system.replaceHome) job = job.then(function () { return setReplaceHome(false); }).then(function () { system.replaceHome = false; });
+    if (system.homeButton) job = job.then(function () { return setHomeButton(false); }).then(function () { system.homeButton = false; });
+    return job.catch(function (e) { trace("hooks stay", e.message); });
   }
   // Input Hook's keybinds.json: an object, or null when it can't be read safely.
   function parseBinds(text) {
@@ -1233,11 +1316,15 @@
     {
       name: "behaviour", glyph: "behave", sub: "behaviourSub", hint: "changeHint",
       rows: function () {
-        return [
+        var rows = [];
+        if (system.chooser) rows.push({ type: "chooser", key: "chooser", label: "Home Chooser", desc: t(system.chosen ? "chooserOn" : "chooserOff") });
+        if (!system.chosen) rows.push(
           { type: "system", key: "replaceHome", label: t("replaceHome"), desc: t("replaceHomeDesc") },
-          { type: "system", key: "homeButton", label: t("homeButton"), desc: t("homeButtonDesc") },
+          { type: "system", key: "homeButton", label: t("homeButton"), desc: t("homeButtonDesc") }
+        );
+        return rows.concat([
           choice("idlePause", t("idlePause"), t("idlePauseDesc"), [[0, t("never")], [5, t("min", { n: 5 })], [10, t("min", { n: 10 })], [30, t("min", { n: 30 })]]),
-        ];
+        ]);
       },
     },
     {
@@ -1404,6 +1491,7 @@
     var desc = r.desc;
     if (r.type === "toggle") right = sw(settings[r.key]);
     else if (r.type === "system") right = system.known ? sw(system[r.key]) : '<div class="val">…</div>';
+    else if (r.type === "chooser") right = '<div class="val">' + (system.chosen ? "✓" : "<i>›</i>") + "</div>";
     else if (r.type === "choice") right = chevrons(optionLabel(r.key, r.options));
     else if (r.type === "info") right = '<div class="val">' + esc(r.value) + "</div>";
     else if (r.type === "action") right = '<div class="val">' + (pendingReset ? t("pressAgain") : "") + "</div>";
@@ -1461,12 +1549,24 @@
     el.rows.innerHTML = rowsCache.map(rowHtml).join("");
     el.rows.style.transform = "translateY(0px)";
     if (s.name === "apps") loadMissingIcons();
-    if (s.name === "behaviour") readSystem().then(refreshSection).catch(function () {});
+    if (s.name === "behaviour") readSystem().then(refreshBehaviour).catch(function () {});
   }
-  function refreshSection() {
-    if (ui.zone !== "settings") return;
-    for (var i = 0; i < rowsCache.length; i++) refreshRow(i);
+  // The open section with its rows as they are now, the focus staying on the same row.
+  function redrawSection() {
+    var was = rowsCache[ui.row];
+    var id = function (r) { return r.id || r.key || r.label; };
+    rowsCache = SECTIONS[ui.section].rows();
+    el.rows.innerHTML = rowsCache.map(rowHtml).join("");
+    if (SECTIONS[ui.section].name === "apps") loadMissingIcons();
+    ui.row = Math.min(ui.row, rowsCache.length - 1);
+    var found = false;
+    if (was) focusRow(function (x) { return (found = x.type === was.type && id(x) === id(was)); });
+    if (!found) ui.moving = false; // a picked-up app may be the one that went
+    if (rowsCache[ui.row] && !focusable(rowsCache[ui.row])) ui.row = firstFocusable();
     renderSettings();
+  }
+  function refreshBehaviour() {
+    if (ui.zone === "settings" && SECTIONS[ui.section].name === "behaviour") redrawSection();
   }
   function scrollRowIntoView() {
     var node = el.rows.children[ui.row];
@@ -1538,10 +1638,10 @@
     var job = r.key === "homeButton" ? setHomeButton(want) : setReplaceHome(want);
     job.then(readSystem).then(function () {
       toast(t("applied"));
-      refreshSection();
+      refreshBehaviour();
     }).catch(function (err) {
       toast(t("applyFailed", { err: err.message }));
-      readSystem().then(refreshSection).catch(function () {});
+      readSystem().then(refreshBehaviour).catch(function () {});
     });
   }
   function activateRow(dir) {
@@ -1552,6 +1652,10 @@
       if (r.key === "showWeather") refreshWeather();
     } else if (r.type === "system") {
       if (system.known) applySystem(r);
+      return;
+    } else if (r.type === "chooser") {
+      // Home Chooser asks the user itself; the answer shows when we're back in front.
+      launch(HOME_CHOOSER, "settings", system.chosen ? null : { request: APP_ID });
       return;
     } else if (r.type === "choice") {
       var opts = r.options;
@@ -1953,6 +2057,9 @@
     play();
     // Something may have been installed or removed meanwhile.
     reloadApps();
+    // Home Chooser may have been used meanwhile.
+    var was = system.chosen;
+    readChooser().then(function () { if (system.chosen && !was) return readSystem(); }).then(refreshBehaviour).catch(function () {});
   });
   // Launched again while running (Home button, watcher): come to the front and start
   // fresh on the dock. With handlesRelaunch the system leaves bringing us forward to us.
@@ -1974,6 +2081,7 @@
   buildDock();
   buildDrawer();
   render();
+  watchApps(); // before any other shell command: it keeps the shell answering
   // Start with the scene list kept from last time. On a first start (or after an
   // update from a version that bundled its scenes) wait briefly for the TV's list,
   // so the last scene isn't swapped for a streamed one.

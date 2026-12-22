@@ -4,6 +4,9 @@
 #   aerialhome-watcher.sh [--boot]   start (stopping a running watcher first)
 #   aerialhome-watcher.sh --stop     stop the running watcher
 #   aerialhome-watcher.sh --allow    leave LG's home alone until Aerial Home is back
+#   aerialhome-watcher.sh --apps     print a line whenever an app is installed, updated
+#                                    or removed (run by the app through the Homebrew
+#                                    Channel, which it also keeps from hanging)
 #
 # Started at boot by /var/lib/webosbrew/init.d/50-aerialhome (with --boot), or by
 # the app when "Replace LG's home screen" is switched on. Runs as its own session
@@ -13,6 +16,7 @@ APPDIR=/media/developer/apps/usr/palm/applications/$APP
 # State lives in a directory only root can write, never in world-writable /tmp.
 if [ -d /run ]; then STATE=/run/aerialhome; else STATE=/var/run/aerialhome; fi
 PIDFILE=$STATE/watcher.pid
+APPS_PIDFILE=$STATE/apps.pid
 ALLOW=$STATE/allow-lg-home # present while the user opened LG's home on purpose
 LEGACY_PIDFILE=/tmp/aerialhome-watcher.pid # used by versions before 1.5.0
 
@@ -41,6 +45,31 @@ stop_all() {
   rm -f "$LEGACY_PIDFILE"
 }
 
+# The Homebrew Channel's service sometimes hangs for good: a process it forks to run a
+# command gets stuck on a lock before it becomes that command, and the service waits for
+# it. Ending that process frees the service. $PPID is the service here; a child is only
+# touched if it's still a copy of the service itself (same program, same command line)
+# on two looks, five seconds apart, with the service waiting both times.
+unstick() {
+  service=$(readlink "/proc/$PPID/exe")
+  seen=
+  while sleep 5 && [ -d "/proc/$PPID" ]; do
+    stuck=
+    case "$(cat "/proc/$PPID/wchan" 2>/dev/null)" in
+      *pipe*) # pipe_wait, or pipe_read on newer kernels
+        for child in $(cat "/proc/$PPID/task/$PPID/children" 2>/dev/null); do
+          [ -n "$service" ] && [ "$(readlink "/proc/$child/exe")" = "$service" ] &&
+            [ "$(tr '\0' ' ' <"/proc/$child/cmdline")" = "$(tr '\0' ' ' <"/proc/$PPID/cmdline")" ] && stuck=$child
+        done
+        ;;
+    esac
+    if [ -n "$stuck" ] && [ "$stuck" = "$seen" ]; then
+      kill -KILL "$stuck" && echo unstuck
+    fi
+    seen=$stuck
+  done
+}
+
 case "$1" in
   --stop)
     stop_all
@@ -49,6 +78,26 @@ case "$1" in
   --allow)
     state_dir
     touch "$ALLOW"
+    exit 0
+    ;;
+  --apps)
+    # The Homebrew Channel doesn't end a command when the app that asked for it goes
+    # away, so each start replaces the one before; a closed pipe ends it as well.
+    [ -d "$APPDIR" ] || exit 0
+    state_dir
+    stop_from "$APPS_PIDFILE"
+    echo $$ >"$APPS_PIDFILE"
+    trap '' PIPE
+    unstick &
+    luna-send -n 1000000 luna://com.webos.applicationManager/listApps '{"subscribe":true}' </dev/null 2>/dev/null |
+      {
+        read -r line && echo ready # the first answer is the whole list as it is now
+        while read -r line; do
+          [ -d "$APPDIR" ] || break
+          echo changed || break
+        done
+        kill -TERM -$$ 2>/dev/null # luna-send would only notice at its next message
+      }
     exit 0
     ;;
 esac

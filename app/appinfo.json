@@ -1,8 +1,9 @@
 {
   "id": "io.aerialhome",
-  "version": "1.5.2",
+  "version": "1.6.0",
   "vendor": "Aerial Home",
   "type": "web",
+  "appCategory": ["home"],
   "main": "index.html",
   "title": "Aerial Home",
   "appDescription": "Ad-free home screen with aerial scenes",
