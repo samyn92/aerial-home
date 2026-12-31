@@ -949,8 +949,10 @@
       '<div class="layer dimmer"></div><div class="layer scrim-top"></div><div class="layer scrim-bottom"></div>' +
       '<div class="info"><div class="time"></div><div class="greet"></div><div class="weather"></div></div>' +
       '<div class="scenes"><div class="strip"></div></div>' +
-      '<div class="drawer glass"><h3></h3><div class="grid-wrap"><div class="grid"></div></div></div>' +
-      '<div class="dock"><div class="dock-inner glass"></div></div>' +
+      '<div class="tray">' +
+        '<div class="drawer glass"><h3></h3><div class="grid-wrap"><div class="grid"></div></div></div>' +
+        '<div class="dock"><div class="dock-inner glass"></div></div>' +
+      '</div>' +
       '<div class="layer shade"></div>' +
       '<div class="win glass"><div class="close">' + GLYPH.close + "</div>" +
       '<div class="side"><h1></h1><div class="navs"></div></div><div class="vline"></div>' +
@@ -960,7 +962,7 @@
   var q = function (s) { return root.querySelector(s); };
   var el = {
     dimmer: q(".dimmer"), info: q(".info"), time: q(".time"), greet: q(".greet"), weather: q(".weather"),
-    scenes: q(".scenes"), strip: q(".strip"), drawer: q(".drawer"), drawerTitle: q(".drawer h3"), grid: q(".grid"),
+    scenes: q(".scenes"), strip: q(".strip"), tray: q(".tray"), drawer: q(".drawer"), drawerTitle: q(".drawer h3"), grid: q(".grid"),
     dock: q(".dock"), dockInner: q(".dock-inner"), shade: q(".shade"), win: q(".win"), winTitle: q(".side h1"),
     navs: q(".navs"), title: q(".pane h2"), sub: q(".pane .sub"), rows: q(".rows"), rowsWrap: q(".rows-wrap"),
     hint: q(".hint"), toast: q(".toast"), fade: q(".fade"), close: q(".close"), poster: q(".poster"),
@@ -1018,6 +1020,7 @@
 
   // ------------------------------------------------------------------- dock
   var dockItems = [];
+  var dockTiles = el.dockInner.getElementsByClassName("app");
   var focusedDock = null;
   function buildDock() {
     dockItems = settings.dockApps.filter(isApp).concat(settings.dockInputs.filter(function (id) { return catalog[id]; }));
@@ -1035,12 +1038,12 @@
   }
   function renderDock() {
     var z = ui.zone;
+    el.tray.classList.toggle("open", z === "drawer");
     el.dock.className =
       "dock" + (settings.dockStyle === "floating" ? " floating" : "") +
-      (z === "dock" ? " active" : z === "scenes" ? " dim" : z === "drawer" ? " lifted" : " hidden") +
+      (z === "dock" ? " active" : z === "scenes" ? " dim" : z === "drawer" ? "" : " hidden") +
       " labels-" + settings.labels;
-    var apps = el.dockInner.querySelectorAll(".app");
-    focusedDock = setFocused(focusedDock, apps[ui.dockFocus], "on");
+    focusedDock = setFocused(focusedDock, dockTiles[ui.dockFocus], "on");
     el.info.style.opacity = z === "settings" ? "0" : "1";
     // Clean view: the dock slides away, the info lifts out, only the video stays.
     root.classList.toggle("clean", z === "clean");
@@ -1054,7 +1057,25 @@
   // ----------------------------------------------------------------- drawer
   var drawerItems = [];
   var focusedDrawer = null;
-  var drawerGeometryDirty = true;
+  var drawerWarmup = null;
+  // webOS decodes offscreen icons on the first slide, including the row just
+  // below the two on screen. Prepare those icons once after playback starts.
+  function prepareDrawer() {
+    if (document.hidden || ui.zone !== "dock") return;
+    var icons = el.grid.querySelectorAll(".cell:nth-child(-n+" + 3 * DRAWER_COLS + ") img");
+    Promise.all(Array.from(icons, function (img) {
+      return img.decode().catch(function () {}); // A missing icon shouldn't block the others.
+    })).then(function () {
+      requestIdleCallback(function () {
+        if (document.hidden || ui.zone !== "dock") return;
+        // Hold the drawer in the viewport invisibly so Chromium paints it too.
+        var hidden = { transform: "translateY(-100%)", opacity: 0 };
+        drawerWarmup = el.drawer.animate([hidden, hidden], 300);
+        drawerWarmup.onfinish = function () { drawerWarmup = null; };
+      });
+    });
+  }
+  v.addEventListener("playing", function () { requestIdleCallback(prepareDrawer); }, { once: true });
   function buildDrawer() {
     drawerItems = (settings.drawerApps || []).filter(isApp);
     drawerItems.push("__add");
@@ -1062,25 +1083,17 @@
       var title = id === "__add" ? t("addApps") : appTitle(id);
       return '<div class="cell"><div class="tile">' + tileHtml(id) + '<div class="ring"></div></div><div class="cl">' + esc(title) + "</div></div>";
     }).join("");
-    drawerGeometryDirty = true;
     if (ui.drawerFocus >= drawerItems.length) ui.drawerFocus = drawerItems.length - 1;
+    focusDrawer();
   }
-  function renderDrawer() {
-    el.drawer.className = "drawer glass" + (ui.zone === "drawer" ? " open" : "");
-    focusedDrawer = setFocused(focusedDrawer, ui.zone === "drawer" ? el.grid.children[ui.drawerFocus] : null, "on");
-    // Up to two rows are visible; scroll so the focused row is one of them.
-    var rowH = settings.iconSize + 48 + 28;
-    var rows = Math.ceil(drawerItems.length / DRAWER_COLS);
-    var visible = Math.min(2, rows);
-    if (drawerGeometryDirty) el.grid.parentNode.style.height = visible * rowH + 16 + "px";
-    var row = Math.floor(ui.drawerFocus / DRAWER_COLS);
-    var top = Math.min(Math.max(0, row - 1), rows - visible);
-    el.grid.style.transform = "translateY(" + -top * rowH + "px)";
-    // Lift the dock so it sits one spacing unit above the drawer.
-    if (drawerGeometryDirty) {
-      el.dock.style.setProperty("--lift", 56 + el.drawer.offsetHeight + 28 - 118 + "px");
-      drawerGeometryDirty = false;
-    }
+  // Keep the selection in place while closed so opening only moves the tray.
+  function focusDrawer() {
+    var cell = el.grid.children[ui.drawerFocus];
+    if (focusedDrawer === cell) return;
+    focusedDrawer = setFocused(focusedDrawer, cell, "on");
+    // Keep the row above the focused one in view.
+    var top = Math.max(0, Math.floor(ui.drawerFocus / DRAWER_COLS) - 1);
+    el.grid.style.transform = top ? "translateY(calc(-" + top + " * var(--row-height)))" : "";
   }
   function openDrawerItem(why) {
     var id = drawerItems[ui.drawerFocus];
@@ -1805,7 +1818,6 @@
     if (!scope || scope === "apps" || scope === "icons" || scope === "input" || scope === "size") buildDock();
     if (!scope || scope === "apps" || scope === "icons") buildDrawer();
     if (!scope || scope === "scenes") buildPicker();
-    if (scope === "size") drawerGeometryDirty = true;
     v.loop = !settings.autoRotate;
   }
   function focusRow(match) {
@@ -2009,7 +2021,7 @@
       buildDrawer();
     }
     renderDock();
-    if (ui.zone === "drawer" || lastRenderedZone === "drawer") renderDrawer();
+    if (ui.zone === "drawer") focusDrawer();
     if (ui.zone === "scenes" || lastRenderedZone === "scenes") renderScenes();
     if (ui.zone === "settings" || lastRenderedZone === "settings") renderSettings();
     lastRenderedZone = ui.zone;
@@ -2029,6 +2041,7 @@
   }
   function openDrawer() {
     if (!drawerItems.length) return;
+    if (drawerWarmup) { drawerWarmup.cancel(); drawerWarmup = null; }
     ui.zone = "drawer";
     ui.drawerFocus = Math.min(ui.drawerFocus, drawerItems.length - 1);
   }
@@ -2170,7 +2183,7 @@
     if (ui.zone === "dock") {
       var app = hit(tgt, "app", el.dockInner);
       if (app) {
-        var i = Array.prototype.indexOf.call(el.dockInner.querySelectorAll(".app"), app);
+        var i = Array.prototype.indexOf.call(dockTiles, app);
         if (i !== ui.dockFocus) { ui.dockFocus = i; dirty = true; }
       }
     } else if (ui.zone === "drawer") {
@@ -2208,7 +2221,7 @@
     if (ui.zone === "dock") {
       var app = hit(tgt, "app", el.dockInner);
       if (app) {
-        ui.dockFocus = Array.prototype.indexOf.call(el.dockInner.querySelectorAll(".app"), app);
+        ui.dockFocus = Array.prototype.indexOf.call(dockTiles, app);
         openDockItem("click");
       }
     } else if (ui.zone === "drawer") {

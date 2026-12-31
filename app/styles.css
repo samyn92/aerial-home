@@ -242,11 +242,31 @@ body {
 }
 
 /* ------------------------------------------------------------------ dock */
-#aerial .dock {
+/* The drawer gives the tray its height. Slide both together, keeping 28px
+   between them and the closed dock 118px from the bottom. */
+#aerial .tray {
+  --slide: transform 0.26s cubic-bezier(0.2, 0.8, 0.2, 1);
   position: absolute;
   left: 0;
   width: 1920px;
-  bottom: 118px;
+  bottom: 56px;
+  transform: translateY(calc(100% + 56px + 28px - 118px));
+  transition: var(--slide);
+  will-change: transform;
+}
+#aerial .tray.open {
+  transform: translateY(0);
+}
+@media (prefers-reduced-motion: reduce) {
+  #aerial .tray {
+    --slide: none;
+  }
+}
+#aerial .dock {
+  position: absolute;
+  left: 0;
+  width: 100%;
+  bottom: calc(100% + 28px);
   display: flex;
   justify-content: center;
   transition: opacity 0.35s ease, transform 0.5s cubic-bezier(0.2, 0.8, 0.2, 1);
@@ -304,15 +324,12 @@ body {
   opacity: 1;
 }
 #aerial .dock.labels-never .lbl,
-#aerial .dock.lifted .lbl {
+#aerial .tray.open .lbl {
   opacity: 0 !important;
 }
 #aerial .dock.dim {
   opacity: 0.35;
   transform: translateY(24px);
-}
-#aerial .dock.lifted {
-  transform: translateY(calc(-1 * var(--lift, 410px)));
 }
 #aerial .dock.hidden {
   opacity: 0;
@@ -321,21 +338,20 @@ body {
 
 /* ---------------------------------------------------- drawer ("More apps") */
 #aerial .drawer {
-  position: absolute;
-  left: 96px;
   width: 1728px;
-  bottom: 56px;
+  margin: 0 auto;
   box-sizing: border-box;
   border-radius: 56px;
   padding-top: 28px;
-  opacity: 0;
-  transform: translateY(80px);
-  transition: opacity 0.3s ease, transform 0.35s ease;
-  will-change: transform, opacity;
+  /* The full-width glass gradient stalls the slide on webOS. */
+  background: var(--glass-a);
+  /* Park the drawer and its shadow below the screen so there's no large fade. */
+  transform: translateY(160px);
+  transition: var(--slide);
+  will-change: transform;
   pointer-events: none;
 }
-#aerial .drawer.open {
-  opacity: 1;
+#aerial .tray.open .drawer {
   transform: translateY(0);
   pointer-events: auto;
 }
@@ -348,6 +364,8 @@ body {
   margin: 0 0 6px 72px;
 }
 #aerial .grid-wrap {
+  --row-height: calc(var(--ic) + 48px + 28px);
+  max-height: calc(16px + 2 * var(--row-height));
   overflow: hidden;
   position: relative;
 }
@@ -363,7 +381,7 @@ body {
 #aerial .cell {
   position: relative;
   width: 176px;
-  height: calc(var(--ic) + 48px);
+  height: calc(var(--row-height) - 28px);
   margin-bottom: 28px;
   display: flex;
   flex-direction: column;
