@@ -962,7 +962,7 @@
   var q = function (s) { return root.querySelector(s); };
   var el = {
     dimmer: q(".dimmer"), info: q(".info"), time: q(".time"), greet: q(".greet"), weather: q(".weather"),
-    scenes: q(".scenes"), strip: q(".strip"), tray: q(".tray"), drawerTitle: q(".drawer h3"), grid: q(".grid"),
+    scenes: q(".scenes"), strip: q(".strip"), tray: q(".tray"), drawer: q(".drawer"), drawerTitle: q(".drawer h3"), grid: q(".grid"),
     dock: q(".dock"), dockInner: q(".dock-inner"), shade: q(".shade"), win: q(".win"), winTitle: q(".side h1"),
     navs: q(".navs"), title: q(".pane h2"), sub: q(".pane .sub"), rows: q(".rows"), rowsWrap: q(".rows-wrap"),
     hint: q(".hint"), toast: q(".toast"), fade: q(".fade"), close: q(".close"), poster: q(".poster"),
@@ -1057,6 +1057,25 @@
   // ----------------------------------------------------------------- drawer
   var drawerItems = [];
   var focusedDrawer = null;
+  var drawerWarmup = null;
+  // webOS decodes offscreen icons on the first slide, including the row just
+  // below the two on screen. Prepare those icons once after playback starts.
+  function prepareDrawer() {
+    if (document.hidden || ui.zone !== "dock") return;
+    var icons = el.grid.querySelectorAll(".cell:nth-child(-n+" + 3 * DRAWER_COLS + ") img");
+    Promise.all(Array.from(icons, function (img) {
+      return img.decode().catch(function () {}); // A missing icon shouldn't block the others.
+    })).then(function () {
+      requestIdleCallback(function () {
+        if (document.hidden || ui.zone !== "dock") return;
+        // Hold the drawer in the viewport invisibly so Chromium paints it too.
+        var hidden = { transform: "translateY(-100%)", opacity: 0 };
+        drawerWarmup = el.drawer.animate([hidden, hidden], 300);
+        drawerWarmup.onfinish = function () { drawerWarmup = null; };
+      });
+    });
+  }
+  v.addEventListener("playing", function () { requestIdleCallback(prepareDrawer); }, { once: true });
   function buildDrawer() {
     drawerItems = (settings.drawerApps || []).filter(isApp);
     drawerItems.push("__add");
@@ -2022,6 +2041,7 @@
   }
   function openDrawer() {
     if (!drawerItems.length) return;
+    if (drawerWarmup) { drawerWarmup.cancel(); drawerWarmup = null; }
     ui.zone = "drawer";
     ui.drawerFocus = Math.min(ui.drawerFocus, drawerItems.length - 1);
   }
